@@ -11,15 +11,17 @@ Usage:
     .venv/bin/python pull_and_ingest.py wells_fargo  # one site
     .venv/bin/python pull_and_ingest.py --no-ingest  # export only, skip ledger_engine
 
-!!  SELECTORS BELOW ARE UNVERIFIED  !!
-These were written from J.R.'s hand-mapped notes (2026-07-25) but have never been run
-against the live sites. Expect the first supervised run to need selector corrections.
+SELECTOR STATUS
+  wells_fargo   VERIFIED against the live site 2026-07-25 (see export_wells_fargo).
+  costco_citi   UNVERIFIED -- written from hand-mapped notes, never run.
+  goldman_sachs UNVERIFIED -- written from hand-mapped notes, never run.
 Every step fails LOUDLY with the step name rather than silently continuing.
 """
 
 from __future__ import annotations
 
 import argparse
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -64,19 +66,39 @@ def export_wells_fargo(page, site) -> list[Path]:
     """Both accounts export from ONE download page by switching the account dropdown.
     WF names every file generically (Checking.csv / CreditCard.csv) regardless of the
     account chosen, so each file is renamed IMMEDIATELY after its own download --
-    never batch the renames, or the two become impossible to tell apart."""
+    never batch the renames, or the two become impossible to tell apart.
+
+    Selectors verified against the live site 2026-07-25:
+      - "Download Account Activity" is a <button>, not a link.
+      - The account picker is a custom <div role="combobox" id="dropdown-id">, not a
+        <select>, so select_option() does not work -- expand it, then click the option.
+      - The format chooser is <div role="radio">, not <input type=radio>, and CSV is
+        already aria-checked by default.
+      - wait_for_load_state("networkidle") NEVER settles here (WF holds long-lived
+        connections), so every wait keys off an actual element instead.
+    """
     saved = []
-    step("open Download Account Activity")
-    page.get_by_role("link", name="Download Account Activity").first.click(timeout=STEP_TIMEOUT)
-    page.wait_for_load_state("networkidle")
+    # Tolerate starting from either Account Detail or the download page itself.
+    if page.locator("#dropdown-id").count() == 0:
+        step("open Download Account Activity")
+        page.get_by_role("button", name="Download Account Activity").first.click(timeout=STEP_TIMEOUT)
+        page.wait_for_selector("#dropdown-id", timeout=STEP_TIMEOUT)
+    else:
+        step("already on the download page")
 
     for export in site["exports"]:
         account = export["account"]
         step(f"select account: {account}")
-        page.get_by_label("Select account").select_option(label=account, timeout=STEP_TIMEOUT)
+        combo = page.locator("#dropdown-id")
+        if combo.get_attribute("aria-expanded") != "true":
+            combo.click(timeout=STEP_TIMEOUT)
+        # Option ids are randomised per session (e.g. SPJCNAIK), so match on text.
+        page.get_by_role("option", name=re.compile(account, re.I)).first.click(timeout=STEP_TIMEOUT)
 
-        step("ensure CSV format selected")
-        page.get_by_role("radio", name="Comma Delimited").check(timeout=STEP_TIMEOUT)
+        step("verify CSV format selected")
+        csv_radio = page.get_by_role("radio", name=re.compile(r"CSV", re.I)).first
+        if csv_radio.get_attribute("aria-checked") != "true":
+            csv_radio.click(timeout=STEP_TIMEOUT)
         # Date range: WF prefills the last 90 days, which is what we want.
         # ledger_engine dedups on overlap, so re-pulling old rows is harmless.
 
@@ -134,7 +156,7 @@ def export_goldman_sachs(page, site) -> list[Path]:
     step("open hamburger menu -> Statements")
     page.get_by_role("button", name="Menu").first.click(timeout=STEP_TIMEOUT)
     page.get_by_role("link", name="Statements").first.click(timeout=STEP_TIMEOUT)
-    page.wait_for_load_state("networkidle")
+    page.wait_for_load_state("domcontentloaded")
     # Filters default to Account Statements / All Accounts / Last 60 days -- no change needed.
 
     step("open most recent statement (new tab)")

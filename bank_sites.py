@@ -195,21 +195,33 @@ def launch_chrome(urls: list[str]) -> None:
 # ---------------------------------------------------------------------------
 # Download capture
 # ---------------------------------------------------------------------------
+TCC_HELP = (
+    "macOS is blocking access. Grant your terminal access to the folder in\n"
+    "System Settings > Privacy & Security > Files and Folders, then re-run."
+)
+
+
 def snapshot_downloads() -> set[Path]:
+    """Best-effort listing of ~/Downloads, used only to spot new files for the FALLBACK
+    capture path. Playwright's expect_download() needs none of this, so a permission
+    problem here must not abort a run that would otherwise succeed -- degrade to an
+    empty snapshot and let wait_for_new_download() raise if it is genuinely needed."""
     try:
         return {p for p in DOWNLOADS.iterdir() if p.is_file()}
     except (PermissionError, OSError):
-        # macOS TCC blocks ~/Downloads until the running terminal is granted access.
-        raise SystemExit(
-            f"Cannot read {DOWNLOADS}\n"
-            "macOS is blocking access. Grant your terminal access to the Downloads folder in\n"
-            "System Settings > Privacy & Security > Files and Folders, then re-run."
-        )
+        return set()
 
 
 def wait_for_new_download(before: set[Path], timeout: int = 120) -> Path:
     """Fallback for downloads Playwright can't see (e.g. Chrome's PDF viewer save button,
     which can route through a native OS dialog outside the page context)."""
+    try:
+        DOWNLOADS.iterdir().__next__()
+    except (PermissionError, OSError) as e:
+        raise SystemExit(f"Cannot read {DOWNLOADS} ({e.__class__.__name__})\n{TCC_HELP}")
+    except StopIteration:
+        pass
+
     deadline = time.time() + timeout
     while time.time() < deadline:
         now = {p for p in DOWNLOADS.iterdir() if p.is_file()}
@@ -228,9 +240,25 @@ def wait_for_new_download(before: set[Path], timeout: int = 120) -> Path:
 def move_to_inbox(src: Path, new_name: str) -> Path:
     """Rename per the source's rule and move into Inbox/ for ledger_engine.py."""
     INBOX.mkdir(parents=True, exist_ok=True)
+
+    def taken(p: Path) -> bool:
+        """Path.exists() swallows PermissionError and returns False, which would make
+        the de-dup loop below silently no-op and let shutil.move() overwrite a real
+        file. Treat "cannot tell" as "taken" so a re-run never destroys an earlier pull."""
+        try:
+            return p.exists() or p.is_symlink()
+        except PermissionError:
+            try:
+                p.stat()
+                return True
+            except FileNotFoundError:
+                return False
+            except PermissionError:
+                return True
+
     dest = INBOX / new_name
     n = 2
-    while dest.exists():
+    while taken(dest):
         dest = INBOX / f"{Path(new_name).stem} ({n}){Path(new_name).suffix}"
         n += 1
     shutil.move(str(src), str(dest))
