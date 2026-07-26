@@ -23,6 +23,9 @@ def main() -> int:
     if bs.chrome_is_running():
         print(f"Chrome is already listening on port {bs.CDP_PORT} -- reusing it.")
         print("If that's an unrelated Chrome, quit it and re-run.\n")
+        # Reusing is not enough: the previous run's windows may all be closed, which
+        # leaves Chrome running with no tabs at all. Open any that are missing.
+        bs.open_tabs_via_cdp([s["url"] for s in sites.values()])
     else:
         print(f"Launching Chrome (profile: {bs.PROFILE_DIR})\n")
         bs.launch_chrome([s["url"] for s in sites.values()])

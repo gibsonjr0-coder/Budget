@@ -136,6 +136,38 @@ def chrome_is_running() -> bool:
         return s.connect_ex(("127.0.0.1", CDP_PORT)) == 0
 
 
+def open_tabs_via_cdp(urls: list[str]) -> None:
+    """Open tabs in an ALREADY-RUNNING Chrome using the HTTP debug endpoint.
+
+    Needed because closing every Chrome window leaves the process alive with zero
+    browser contexts, and in that state Playwright's connect_over_cdp() fails outright
+    with "Browser context management is not supported". Creating a target this way
+    gives Chrome a window again, so phase 2 can attach.
+    Skips any site that already has a tab open, so re-running never piles up duplicates.
+    """
+    import json
+    import urllib.parse
+    import urllib.request
+
+    try:
+        with urllib.request.urlopen(f"{CDP_URL}/json/list", timeout=10) as r:
+            open_urls = [t.get("url", "") for t in json.load(r)]
+    except Exception:
+        open_urls = []
+
+    for url in urls:
+        host = urllib.parse.urlparse(url).netloc.replace("www.", "")
+        if any(host in u for u in open_urls):
+            continue
+        req = urllib.request.Request(
+            f"{CDP_URL}/json/new?{urllib.parse.quote(url, safe='')}", method="PUT"
+        )
+        try:
+            urllib.request.urlopen(req, timeout=15).read()
+        except Exception as e:
+            raise SystemExit(f"Could not open {url} in the running Chrome: {e}")
+
+
 def launch_chrome(urls: list[str]) -> None:
     """Spawn Chrome DETACHED so it outlives this process and phase 2 can attach."""
     PROFILE_DIR.mkdir(parents=True, exist_ok=True)
