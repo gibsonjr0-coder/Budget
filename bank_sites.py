@@ -237,14 +237,23 @@ def wait_for_new_download(before: set[Path], timeout: int = 120) -> Path:
     raise TimeoutError(f"No new file appeared in {DOWNLOADS} within {timeout}s.")
 
 
-def move_to_inbox(src: Path, new_name: str) -> Path:
-    """Rename per the source's rule and move into Inbox/ for ledger_engine.py."""
-    INBOX.mkdir(parents=True, exist_ok=True)
+def save_bytes_to_inbox(data: bytes, new_name: str) -> Path:
+    """Write already-fetched bytes straight into Inbox/.
 
+    Used when a site exposes a direct download URL that can be fetched through the
+    browser's authenticated session (GS Select). This skips the Downloads folder,
+    Chrome's PDF viewer and any native save dialog entirely -- all of which are
+    fragile or invisible to Playwright.
+    """
+    INBOX.mkdir(parents=True, exist_ok=True)
+    dest = _free_path(INBOX / new_name)
+    dest.write_bytes(data)
+    return dest
+
+
+def _free_path(dest: Path) -> Path:
+    """First non-colliding path, treating "cannot tell" as taken (see move_to_inbox)."""
     def taken(p: Path) -> bool:
-        """Path.exists() swallows PermissionError and returns False, which would make
-        the de-dup loop below silently no-op and let shutil.move() overwrite a real
-        file. Treat "cannot tell" as "taken" so a re-run never destroys an earlier pull."""
         try:
             return p.exists() or p.is_symlink()
         except PermissionError:
@@ -256,10 +265,19 @@ def move_to_inbox(src: Path, new_name: str) -> Path:
             except PermissionError:
                 return True
 
-    dest = INBOX / new_name
-    n = 2
-    while taken(dest):
-        dest = INBOX / f"{Path(new_name).stem} ({n}){Path(new_name).suffix}"
+    n, out = 2, dest
+    while taken(out):
+        out = dest.with_name(f"{dest.stem} ({n}){dest.suffix}")
         n += 1
+    return out
+
+
+def move_to_inbox(src: Path, new_name: str) -> Path:
+    """Rename per the source's rule and move into Inbox/ for ledger_engine.py."""
+    # Path.exists() swallows PermissionError and returns False, which would make the
+    # de-dup check silently no-op and let shutil.move() overwrite a real file, so
+    # _free_path() treats "cannot tell" as "taken".
+    INBOX.mkdir(parents=True, exist_ok=True)
+    dest = _free_path(INBOX / new_name)
     shutil.move(str(src), str(dest))
     return dest

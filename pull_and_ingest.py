@@ -12,9 +12,10 @@ Usage:
     .venv/bin/python pull_and_ingest.py --no-ingest  # export only, skip ledger_engine
 
 SELECTOR STATUS
-  wells_fargo   VERIFIED against the live site 2026-07-25 (see export_wells_fargo).
-  costco_citi   UNVERIFIED -- written from hand-mapped notes, never run.
-  goldman_sachs UNVERIFIED -- written from hand-mapped notes, never run.
+  wells_fargo   VERIFIED 2026-07-25 -- ran end to end, both CSVs filed and detected.
+  goldman_sachs VERIFIED 2026-07-26 -- ran end to end, PDF filed and parsed.
+  costco_citi   PARTIAL 2026-07-26 -- navigation mapped; period dropdown and export
+                dialog still unverified (see export_costco_citi).
 Every step fails LOUDLY with the step name rather than silently continuing.
 """
 
@@ -25,6 +26,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+from urllib.parse import urljoin
 
 import bank_sites as bs
 
@@ -34,7 +36,7 @@ try:
 except ImportError:
     raise SystemExit("Playwright missing. Run: .venv/bin/python -m pip install playwright")
 
-STEP_TIMEOUT = 30_000  # ms; banks are slow, but a wrong selector should not hang forever
+STEP_TIMEOUT = 45_000  # ms; banks are slow, but a wrong selector should not hang forever
 
 
 def step(name: str):
@@ -236,23 +238,48 @@ def export_goldman_sachs(page, site) -> list[Path]:
         )
     # Filters default to Account Statements / All Accounts / Last 60 days -- no change needed.
 
-    step("open most recent statement (new tab)")
-    before = bs.snapshot_downloads()
-    try:
-        with page.context.expect_page(timeout=STEP_TIMEOUT) as new_tab:
-            page.get_by_role("link", name="Statement").first.click()
-        viewer = new_tab.value
-        viewer.wait_for_load_state()
-        step("trigger download from Chrome's PDF viewer")
-        viewer.keyboard.press("Meta+s")   # viewer toolbar has no stable DOM handle
-    except PWTimeout:
-        raise RuntimeError("Statement link did not open a new tab -- selector likely wrong.")
+    step("find the most recent statement")
+    rows = page.evaluate("""() => [...document.querySelectorAll('a[href*="statements/download"]')]
+        .map(a => ({
+          href: a.getAttribute('href'),
+          name: (a.innerText||'').trim().replace(/\\s+/g,' '),
+          row: ((a.closest('tr,[class*=row],li')||{}).innerText||'').replace(/\\s+/g,' '),
+        }))""")
+    if not rows:
+        raise RuntimeError(
+            "No statement download links found. The list may still be loading, or the "
+            "markup changed (expected <a href*='statements/download'>)."
+        )
 
-    print("      waiting for the PDF to land (approve any macOS save dialog)...")
-    src = bs.wait_for_new_download(before, timeout=180)
+    def row_date(r):
+        m = re.search(r"([A-Z][a-z]{2})\s+(\d{1,2}),?\s*(\d{4})", r["row"])
+        if not m:
+            return (0, 0, 0)
+        months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                  "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+        mon = months.index(m.group(1)) + 1 if m.group(1) in months else 0
+        return (int(m.group(3)), mon, int(m.group(2)))
 
-    dest = bs.move_to_inbox(src, export["rename_to"].format(stamp=bs.stamp()))
-    print(f"      -> {dest.name}  (parse later: parse_gs_statement.py)")
+    latest = max(rows, key=row_date)
+    print(f"      {len(rows)} statement(s); newest = {latest['name']!r}")
+
+    # The statement name is itself a direct download URL. Fetching it through the
+    # browser's authenticated session avoids Chrome's PDF viewer, any native save
+    # dialog, and the Downloads folder -- every fragile part of the original plan.
+    step("fetch the PDF through the logged-in session")
+    url = urljoin(page.url, latest["href"])
+    resp = page.request.get(url, timeout=STEP_TIMEOUT)
+    if not resp.ok:
+        raise RuntimeError(f"Statement download returned HTTP {resp.status} for {url[:80]}")
+    data = resp.body()
+    if not data.startswith(b"%PDF"):
+        raise RuntimeError(
+            f"Downloaded {len(data)} bytes but it is not a PDF (starts with {data[:8]!r}) -- "
+            "the session may have expired mid-request."
+        )
+
+    dest = bs.save_bytes_to_inbox(data, export["rename_to"].format(stamp=bs.stamp()))
+    print(f"      -> {dest.name}  ({len(data):,} bytes; parse with parse_gs_statement.py)")
     return [dest]
 
 
