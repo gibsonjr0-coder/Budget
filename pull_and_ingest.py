@@ -118,30 +118,65 @@ def export_wells_fargo(page, site) -> list[Path]:
 
 
 def export_costco_citi(page, site) -> list[Path]:
-    """Year-to-date export beats pulling statement periods one at a time."""
+    """Year-to-date export beats pulling statement periods one at a time.
+
+    Partially verified against the live dashboard 2026-07-26:
+      - The Your Activity section is LAZY-LOADED. It does not exist in the DOM until
+        the page is scrolled down to it, so scrolling is a required step, not a nicety.
+      - Citi renders BOTH mobile and desktop variants of each control and hides one
+        with CSS, so ids are traps: the visible "I want to..." is a plain
+        <div class="dropdown-title"> while <button id="iwanttosc"> is display:none,
+        and the visible period label is #timePeriodDropdown-mobile, not
+        #timePeriodDropdown. Everything below therefore filters on :visible.
+      - Expanding "I want to..." reveals a "View Last Statement" link plus icon-only
+        download and print buttons. The download icon is the export trigger.
+      - Scoping matters: get_by_role("button", name=/download/i) unscoped matches the
+        footer's "GET IT ON Google Play" link and opens a third-party redirect
+        interstitial. Always search WITHIN the activity card.
+
+    STILL UNVERIFIED: the Time Period option list (does it literally say "Year to
+    date"?) and whatever dialog the download icon opens. Expect to correct these.
+    """
     export = site["exports"][0]
-    step("scroll to Your Activity")
-    page.get_by_text("Your Activity").first.scroll_into_view_if_needed(timeout=STEP_TIMEOUT)
+
+    step("scroll to Your Activity (section is lazy-loaded)")
+    activity = page.get_by_text(re.compile(r"Your Activity", re.I)).first
+    activity.scroll_into_view_if_needed(timeout=STEP_TIMEOUT)
+    page.wait_for_timeout(1500)
+
+    # Scope every later lookup to the activity card so footer links can never match.
+    card = page.locator("section,div").filter(has=page.get_by_text(re.compile(r"^Transactions$", re.I))).last
+
+    step("set Time Period -> Year to date")
+    period = page.locator("[id^=timePeriodDropdown]:visible").first
+    period.click(timeout=STEP_TIMEOUT)
+    page.wait_for_timeout(800)
+    page.get_by_text(re.compile(r"Year to date", re.I)).locator("visible=true").first.click(timeout=STEP_TIMEOUT)
+    page.wait_for_timeout(2000)
 
     step("expand 'I want to...'")
-    page.get_by_text("I want to").first.click(timeout=STEP_TIMEOUT)
+    page.locator("div.dropdown-title:visible").filter(
+        has_text=re.compile(r"I want to", re.I)).first.click(timeout=STEP_TIMEOUT)
+    page.wait_for_timeout(1000)
 
-    step("open Time Period dropdown -> Year to date")
-    page.get_by_label("Time Period").click(timeout=STEP_TIMEOUT)
-    page.get_by_role("option", name="Year to date").first.click(timeout=STEP_TIMEOUT)
-
-    step("'I want to...' -> Export")
-    page.get_by_text("I want to").first.click(timeout=STEP_TIMEOUT)
-    page.get_by_text("Export").first.click(timeout=STEP_TIMEOUT)
-
-    step("confirm export (CSV is default)")
+    step("click the download icon (scoped to the activity card)")
     before = bs.snapshot_downloads()
+    dl_btn = card.get_by_role("button", name=re.compile(r"^download$", re.I)).locator("visible=true").first
     try:
         with page.expect_download(timeout=STEP_TIMEOUT) as dl:
-            page.get_by_role("button", name="Export").last.click()
+            dl_btn.click(timeout=STEP_TIMEOUT)
         src = Path(dl.value.path())
     except PWTimeout:
-        src = bs.wait_for_new_download(before)
+        # Citi may raise a format dialog first; CSV is the default selection.
+        step("no direct download -- looking for an export dialog")
+        confirm = page.get_by_role("button", name=re.compile(r"^(export|download)$", re.I)).locator("visible=true")
+        if confirm.count() == 0:
+            raise RuntimeError(
+                "Download icon produced neither a file nor a recognisable export dialog."
+            )
+        with page.expect_download(timeout=STEP_TIMEOUT) as dl:
+            confirm.last.click(timeout=STEP_TIMEOUT)
+        src = Path(dl.value.path())
 
     dest = bs.move_to_inbox(src, export["rename_to"].format(stamp=bs.stamp()))
     print(f"      -> {dest.name}")
