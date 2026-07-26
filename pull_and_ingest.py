@@ -53,6 +53,32 @@ def find_tab(browser, url_match: str):
     )
 
 
+LOGGED_OUT_MARKERS = re.compile(
+    r"secure login|sign on to view|enter your (username|user id|email)|"
+    r"password\s*$|session (has )?(expired|timed out)", re.I | re.M
+)
+
+
+def assert_session_alive(page, label: str) -> None:
+    """Fail loudly when a tab has silently fallen back to a login screen.
+
+    Observed on GS Select 2026-07-26: an expired session does NOT error. The SPA
+    renders skeleton placeholders forever, logs nothing to the console, and never
+    fires its statement API call -- so a naive script would just time out on a
+    selector and blame the selector. Checking for login text turns that into a
+    clear "log in again" message.
+    """
+    try:
+        text = page.inner_text("body", timeout=10_000)
+    except Exception:
+        return  # can't read the page; let the normal step failure report it
+    if LOGGED_OUT_MARKERS.search(text[:4000]):
+        raise RuntimeError(
+            f"{label}: this tab is showing a login screen -- the session expired. "
+            "Log in again in the browser, then re-run."
+        )
+
+
 def confirm_logged_in(site: dict) -> bool:
     """Hard requirement: never automate a tab until J.R. confirms login finished."""
     ans = input(f"  Are you fully logged into {site['label']}? [y/N/skip] ").strip().lower()
@@ -188,10 +214,26 @@ def export_goldman_sachs(page, site) -> list[Path]:
     tab instead of downloading, so the download is triggered from the viewer -- which may
     surface a native OS save dialog Playwright cannot see. Hence the filesystem fallback."""
     export = site["exports"][0]
-    step("open hamburger menu -> Statements")
-    page.get_by_role("button", name="Menu").first.click(timeout=STEP_TIMEOUT)
-    page.get_by_role("link", name="Statements").first.click(timeout=STEP_TIMEOUT)
+    # Verified 2026-07-26: no hamburger menu is involved -- a "Statements" nav link is
+    # already visible on the dashboard. It is an <a> with no href, so it is NOT exposed
+    # as an ARIA link and get_by_role("link") never matches it; match on text instead.
+    # NEVER page.reload() here: reloading drops the GS session straight to the login page.
+    step("go to Statements")
+    page.locator("a:visible").filter(
+        has_text=re.compile(r"^\s*Statements\s*$", re.I)).first.click(timeout=STEP_TIMEOUT)
     page.wait_for_load_state("domcontentloaded")
+
+    # The list renders skeleton placeholders first and shows them FOREVER if the session
+    # has expired, so wait for real content and re-check auth rather than trusting a sleep.
+    step("wait for the statement list to render")
+    try:
+        page.wait_for_selector("a:has-text('Statement'), td, [class*=row]", timeout=STEP_TIMEOUT)
+    except PWTimeout:
+        assert_session_alive(page, site["label"])
+        raise RuntimeError(
+            "Statement list never rendered (still skeletons) but the page is not a login "
+            "screen -- GS may be slow, or the list markup changed."
+        )
     # Filters default to Account Statements / All Accounts / Last 60 days -- no change needed.
 
     step("open most recent statement (new tab)")
@@ -260,6 +302,7 @@ def main() -> int:
             try:
                 page = find_tab(browser, site["url_match"])
                 page.bring_to_front()
+                assert_session_alive(page, site["label"])
                 saved += FLOWS[key](page, site)
             except Exception as e:
                 # Loud, specific failure -- never pretend a step worked.
