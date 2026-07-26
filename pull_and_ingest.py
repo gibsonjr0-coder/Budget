@@ -1,0 +1,232 @@
+#!/usr/bin/env python3
+"""
+Phase 2: attach to the Chrome opened by open_sites.py, drive each site's export flow,
+rename + file the downloads into Inbox/, then run ledger_engine.py.
+
+This script NEVER types credentials and never touches MFA. It asks you to confirm
+login per site before it touches that tab.
+
+Usage:
+    .venv/bin/python pull_and_ingest.py              # all enabled sites
+    .venv/bin/python pull_and_ingest.py wells_fargo  # one site
+    .venv/bin/python pull_and_ingest.py --no-ingest  # export only, skip ledger_engine
+
+!!  SELECTORS BELOW ARE UNVERIFIED  !!
+These were written from J.R.'s hand-mapped notes (2026-07-25) but have never been run
+against the live sites. Expect the first supervised run to need selector corrections.
+Every step fails LOUDLY with the step name rather than silently continuing.
+"""
+
+from __future__ import annotations
+
+import argparse
+import subprocess
+import sys
+from pathlib import Path
+
+import bank_sites as bs
+
+try:
+    from playwright.sync_api import TimeoutError as PWTimeout
+    from playwright.sync_api import sync_playwright
+except ImportError:
+    raise SystemExit("Playwright missing. Run: .venv/bin/python -m pip install playwright")
+
+STEP_TIMEOUT = 30_000  # ms; banks are slow, but a wrong selector should not hang forever
+
+
+def step(name: str):
+    """Announce a step so a failure message names exactly which selector broke."""
+    print(f"    - {name}")
+
+
+def find_tab(browser, url_match: str):
+    """Locate the already-open, already-logged-in tab for a site."""
+    for context in browser.contexts:
+        for page in context.pages:
+            if url_match in page.url:
+                return page
+    raise RuntimeError(
+        f"No open tab matching '{url_match}'. Did you run open_sites.py and log in?"
+    )
+
+
+def confirm_logged_in(site: dict) -> bool:
+    """Hard requirement: never automate a tab until J.R. confirms login finished."""
+    ans = input(f"  Are you fully logged into {site['label']}? [y/N/skip] ").strip().lower()
+    return ans in ("y", "yes")
+
+
+# ---------------------------------------------------------------------------
+# Per-site export flows
+# ---------------------------------------------------------------------------
+def export_wells_fargo(page, site) -> list[Path]:
+    """Both accounts export from ONE download page by switching the account dropdown.
+    WF names every file generically (Checking.csv / CreditCard.csv) regardless of the
+    account chosen, so each file is renamed IMMEDIATELY after its own download --
+    never batch the renames, or the two become impossible to tell apart."""
+    saved = []
+    step("open Download Account Activity")
+    page.get_by_role("link", name="Download Account Activity").first.click(timeout=STEP_TIMEOUT)
+    page.wait_for_load_state("networkidle")
+
+    for export in site["exports"]:
+        account = export["account"]
+        step(f"select account: {account}")
+        page.get_by_label("Select account").select_option(label=account, timeout=STEP_TIMEOUT)
+
+        step("ensure CSV format selected")
+        page.get_by_role("radio", name="Comma Delimited").check(timeout=STEP_TIMEOUT)
+        # Date range: WF prefills the last 90 days, which is what we want.
+        # ledger_engine dedups on overlap, so re-pulling old rows is harmless.
+
+        step(f"download {account}")
+        before = bs.snapshot_downloads()
+        try:
+            with page.expect_download(timeout=STEP_TIMEOUT) as dl:
+                page.get_by_role("button", name="Download").click()
+            src = Path(dl.value.path())
+        except PWTimeout:
+            src = bs.wait_for_new_download(before)
+
+        dest = bs.move_to_inbox(src, export["rename_to"].format(stamp=bs.stamp()))
+        print(f"      -> {dest.name}")
+        saved.append(dest)
+    return saved
+
+
+def export_costco_citi(page, site) -> list[Path]:
+    """Year-to-date export beats pulling statement periods one at a time."""
+    export = site["exports"][0]
+    step("scroll to Your Activity")
+    page.get_by_text("Your Activity").first.scroll_into_view_if_needed(timeout=STEP_TIMEOUT)
+
+    step("expand 'I want to...'")
+    page.get_by_text("I want to").first.click(timeout=STEP_TIMEOUT)
+
+    step("open Time Period dropdown -> Year to date")
+    page.get_by_label("Time Period").click(timeout=STEP_TIMEOUT)
+    page.get_by_role("option", name="Year to date").first.click(timeout=STEP_TIMEOUT)
+
+    step("'I want to...' -> Export")
+    page.get_by_text("I want to").first.click(timeout=STEP_TIMEOUT)
+    page.get_by_text("Export").first.click(timeout=STEP_TIMEOUT)
+
+    step("confirm export (CSV is default)")
+    before = bs.snapshot_downloads()
+    try:
+        with page.expect_download(timeout=STEP_TIMEOUT) as dl:
+            page.get_by_role("button", name="Export").last.click()
+        src = Path(dl.value.path())
+    except PWTimeout:
+        src = bs.wait_for_new_download(before)
+
+    dest = bs.move_to_inbox(src, export["rename_to"].format(stamp=bs.stamp()))
+    print(f"      -> {dest.name}")
+    return [dest]
+
+
+def export_goldman_sachs(page, site) -> list[Path]:
+    """PDF-only product. The statement link opens Chrome's built-in PDF viewer in a NEW
+    tab instead of downloading, so the download is triggered from the viewer -- which may
+    surface a native OS save dialog Playwright cannot see. Hence the filesystem fallback."""
+    export = site["exports"][0]
+    step("open hamburger menu -> Statements")
+    page.get_by_role("button", name="Menu").first.click(timeout=STEP_TIMEOUT)
+    page.get_by_role("link", name="Statements").first.click(timeout=STEP_TIMEOUT)
+    page.wait_for_load_state("networkidle")
+    # Filters default to Account Statements / All Accounts / Last 60 days -- no change needed.
+
+    step("open most recent statement (new tab)")
+    before = bs.snapshot_downloads()
+    try:
+        with page.context.expect_page(timeout=STEP_TIMEOUT) as new_tab:
+            page.get_by_role("link", name="Statement").first.click()
+        viewer = new_tab.value
+        viewer.wait_for_load_state()
+        step("trigger download from Chrome's PDF viewer")
+        viewer.keyboard.press("Meta+s")   # viewer toolbar has no stable DOM handle
+    except PWTimeout:
+        raise RuntimeError("Statement link did not open a new tab -- selector likely wrong.")
+
+    print("      waiting for the PDF to land (approve any macOS save dialog)...")
+    src = bs.wait_for_new_download(before, timeout=180)
+
+    dest = bs.move_to_inbox(src, export["rename_to"].format(stamp=bs.stamp()))
+    print(f"      -> {dest.name}  (parse later: parse_gs_statement.py)")
+    return [dest]
+
+
+FLOWS = {
+    "wells_fargo": export_wells_fargo,
+    "costco_citi": export_costco_citi,
+    "goldman_sachs": export_goldman_sachs,
+}
+
+
+# ---------------------------------------------------------------------------
+def run_ledger() -> None:
+    """ledger_engine.py already handles backups + Excel-lock detection; just run it.
+    Uses sys.executable (the venv) because pandas/openpyxl are not on system python3."""
+    for args in (["ledger_engine.py"], ["ledger_engine.py", "--all-months"]):
+        print(f"\n{'=' * 70}\n$ {Path(sys.executable).name} {' '.join(args)}\n{'=' * 70}")
+        subprocess.run([sys.executable, *args], cwd=bs.REPO_DIR, check=False)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("sites", nargs="*", help="Site keys to pull (default: all enabled)")
+    ap.add_argument("--no-ingest", action="store_true", help="Export only; skip ledger_engine.py")
+    args = ap.parse_args()
+
+    selected = bs.enabled_sites()
+    if args.sites:
+        unknown = [s for s in args.sites if s not in selected]
+        if unknown:
+            raise SystemExit(f"Unknown/disabled site(s): {unknown}\nAvailable: {list(selected)}")
+        selected = {k: selected[k] for k in args.sites}
+
+    if not bs.chrome_is_running():
+        raise SystemExit(f"Nothing on port {bs.CDP_PORT}. Run open_sites.py first.")
+
+    saved, failed, skipped = [], [], []
+
+    with sync_playwright() as pw:
+        browser = pw.chromium.connect_over_cdp(bs.CDP_URL)
+
+        for key, site in selected.items():
+            print(f"\n{site['label']}")
+            if not confirm_logged_in(site):
+                print("  skipped")
+                skipped.append(site["label"])
+                continue
+            try:
+                page = find_tab(browser, site["url_match"])
+                page.bring_to_front()
+                saved += FLOWS[key](page, site)
+            except Exception as e:
+                # Loud, specific failure -- never pretend a step worked.
+                print(f"  !! FAILED: {type(e).__name__}: {e}")
+                failed.append((site["label"], str(e)))
+
+    print(f"\n{'=' * 70}\nSummary")
+    for d in saved:
+        print(f"  filed   {d.name}")
+    for label in skipped:
+        print(f"  skipped {label}")
+    for label, err in failed:
+        print(f"  FAILED  {label}: {err.splitlines()[0][:90]}")
+
+    if failed and not saved:
+        print("\nNothing downloaded -- not running ledger_engine.py.")
+        return 1
+    if args.no_ingest:
+        print("\n--no-ingest set; stopping before ledger_engine.py.")
+        return 0
+    if saved:
+        run_ledger()
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

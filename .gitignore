@@ -1,0 +1,27 @@
+# Financial data must never be committed, even if it ends up in this folder by accident.
+# The real data directory lives outside this repo (see BUDGET_DATA_DIR in ledger_engine.py),
+# but these rules stay as a safety net.
+Budget.xlsx
+Inbox/
+Archive/
+Backups/
+*.xlsx
+*.xlsm
+
+# Browser automation secrets/session state (Playwright storage_state, cookies, saved logins).
+# Never commit anything that could authenticate as J.R. into a bank account.
+.env
+.env.*
+*storage_state*.json
+*session*.json
+auth_state/
+playwright/.auth/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# OS cruft
+.DS_Store
