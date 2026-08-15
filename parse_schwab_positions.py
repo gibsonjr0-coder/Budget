@@ -5,8 +5,11 @@ Parse Charles Schwab "Positions" CSV exports into structured holding rows.
 Usage:
     python3 parse_schwab_positions.py <path-to-csv-or-folder> [--csv output.csv]
 
-If given a folder, parses every Schwab positions CSV in it.
-Designed to be pointed at Budget/Inbox/ alongside the bank CSVs.
+If given a folder, parses every Schwab positions CSV in it (other CSVs are skipped
+by sniffing the preamble, so pointing this at a folder of bank exports is safe).
+
+These live in Budget/Investments/, NOT Budget/Inbox/ -- see the note below on why
+they are deliberately kept out of the ingest path.
 
 WHY THIS IS NOT A ledger_engine.py SOURCE
 -----------------------------------------
